@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Database Users</title>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+      :root { color: #172033; background: #f4f7fb; font-family: Arial, sans-serif; }
+      body { margin: 0; }
+      main { max-width: 980px; margin: 0 auto; padding: 38px 22px; }
+      h1 { margin: 0 0 8px; font-size: 30px; }
+      .muted { color: #697386; }
+      .cards { display: flex; gap: 14px; margin: 26px 0; }
+      .card, .panel { background: white; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 5px 18px #1720330d; }
+      .card { padding: 18px 22px; min-width: 150px; }
+      .number { display: block; font-size: 28px; font-weight: bold; margin-top: 7px; }
+      .panel { padding: 20px; }
+      input { width: 100%; box-sizing: border-box; padding: 11px 12px; border: 1px solid #cbd5e1; border-radius: 7px; margin-bottom: 16px; font-size: 15px; }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #edf0f4; }
+      th { color: #697386; font-size: 13px; text-transform: uppercase; }
+      .message { padding: 30px; text-align: center; color: #697386; }
+      .error { color: #b42318; }
+      @media (max-width: 650px) { .cards { flex-direction: column; } .panel { overflow-x: auto; } table { min-width: 600px; } }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="text/babel">
+      const { useEffect, useMemo, useState } = React;
+
+      function Dashboard() {
+        const [data, setData] = useState(null);
+        const [search, setSearch] = useState('');
+        const [error, setError] = useState('');
+
+        useEffect(() => {
+          const token = new URLSearchParams(window.location.search).get('token');
+          if (!token) { setError('Dashboard token is missing.'); return; }
+          fetch('/api/data?token=' + encodeURIComponent(token))
+            .then(async response => {
+              const body = await response.json();
+              if (!response.ok) throw new Error(body.error || 'Could not load dashboard data.');
+              return body;
+            })
+            .then(setData)
+            .catch(err => setError(err.message));
+        }, []);
+
+        const users = useMemo(() => {
+          if (!data) return [];
+          const query = search.toLowerCase();
+          return data.users.filter(user =>
+            user.username.toLowerCase().includes(query) || user.email.toLowerCase().includes(query)
+          );
+        }, [data, search]);
+
+        if (error) return <main><div className="panel message error">{error}</div></main>;
+        if (!data) return <main><div className="panel message">Loading dashboard…</div></main>;
+        return (
+          <main>
+            <div className="muted">MySQL host</div>
+            <h1>{data.host_name}</h1>
+            <div className="muted">Database: {data.database}</div>
+            <div className="cards">
+              <div className="card"><span className="muted">Total users</span><span className="number">{data.total_users}</span></div>
+              <div className="card"><span className="muted">Showing</span><span className="number">{users.length}</span></div>
+            </div>
+            <section className="panel">
+              <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search username or email" />
+              {users.length === 0 ? <div className="message">No users found.</div> :
+                <table><thead><tr><th>Username</th><th>Email</th><th>Created date</th></tr></thead>
+                  <tbody>{users.map((user, index) => <tr key={index}><td>{user.username}</td><td>{user.email}</td><td>{user.created_at}</td></tr>)}</tbody>
+                </table>}
+            </section>
+          </main>
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById('root')).render(<Dashboard />);
+    </script>
+  </body>
+</html>

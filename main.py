@@ -4,10 +4,12 @@ import json
 import re
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 import db
+import dashboard_server
 
 
 HOSTS_FILE = Path(__file__).with_name("hosts.json")
@@ -294,6 +296,11 @@ class DatabaseWindow(tk.Toplevel):
         for entry in self.form_entries.values():
             entry.delete(0, tk.END)
         messagebox.showinfo("User saved", "The user was saved successfully.", parent=self)
+        try:
+            dashboard_url = dashboard_server.start_server(self.host, self.db_password, self.selected_database)
+            webbrowser.open(dashboard_url)
+        except Exception as exc:
+            messagebox.showerror("Dashboard error", str(exc), parent=self)
 
 
 class App:
