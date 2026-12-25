@@ -56,7 +56,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             state = self.server.state
-            users = db.list_users(state["host"], state["port"], state["db_user"], state["password"], state["database"])
+            users = db.list_users(
+                state["host"], state["port"], state["db_user"], state["password"], state["database"], state["db_type"]
+            )
             safe_users = [
                 {
                     "username": user["username"],
@@ -68,6 +70,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "host_name": state["host_name"],
+                    "database_type": state["db_type"],
                     "database": state["database"],
                     "total_users": len(safe_users),
                     "users": safe_users,
@@ -110,7 +113,8 @@ def start_server(host: dict, password: str, database: str) -> str:
                 "host_name": host["name"],
                 "host": host["host"],
                 "port": host["port"],
-                "db_user": host["db_user"],
+                "db_user": host.get("db_user", ""),
+                "db_type": host.get("type", "mysql"),
                 "password": password,
                 "database": database,
             }

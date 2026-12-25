@@ -1,16 +1,34 @@
-"""Small MySQL helpers used by the database manager."""
+"""Database operations for MySQL, PostgreSQL, and MongoDB."""
 
 import hashlib
 import re
 import secrets
+from datetime import datetime
 from typing import Any
 
-import mysql.connector
-from mysql.connector import Error
+try:
+    import mysql.connector as mysql
+    from mysql.connector import Error as MySQLError
+except ImportError:
+    mysql = None
+    MySQLError = Exception
+
+try:
+    import pg8000.dbapi as postgres
+except ImportError:
+    postgres = None
+
+try:
+    from pymongo import MongoClient
+    from pymongo.errors import DuplicateKeyError
+except ImportError:
+    MongoClient = None
+    DuplicateKeyError = Exception
 
 
 _DATABASE_NAME = re.compile(r"^[A-Za-z0-9_]+$")
 _PBKDF2_ROUNDS = 120_000
+_DATABASE_TYPES = {"mysql", "postgresql", "mongodb"}
 
 
 def _validate_database(database: str) -> str:
@@ -19,64 +37,167 @@ def _validate_database(database: str) -> str:
     return database
 
 
-def _connect(host: str, port: int, username: str, password: str, database: str | None = None):
+def _database_type(db_type: str) -> str:
+    value = (db_type or "mysql").lower()
+    if value not in _DATABASE_TYPES:
+        raise ValueError("Database type must be mysql, postgresql, or mongodb")
+    return value
+
+
+def _mysql_connect(host: str, port: int, username: str, password: str, database: str | None = None):
+    if mysql is None:
+        raise RuntimeError("MySQL support requires mysql-connector-python")
     try:
         settings: dict[str, Any] = {
-            "host": host,
-            "port": int(port),
-            "user": username,
-            "password": password,
-            "connection_timeout": 5,
+            "host": host, "port": int(port), "user": username, "password": password, "connection_timeout": 5
         }
         if database is not None:
             settings["database"] = _validate_database(database)
-        return mysql.connector.connect(**settings)
+        return mysql.connect(**settings)
     except (ValueError, TypeError):
         raise ValueError("Host, port, username, and password are required") from None
-    except Error as exc:
+    except MySQLError as exc:
         raise RuntimeError(f"Could not connect to MySQL: {exc.msg}") from exc
 
 
-def connect_test(host: str, port: int, username: str, password: str) -> bool:
-    """Return True when the supplied MySQL connection details work."""
-    connection = _connect(host, port, username, password)
-    connection.close()
+def _postgres_connect(host: str, port: int, username: str, password: str, database: str):
+    if postgres is None:
+        raise RuntimeError("PostgreSQL support requires pg8000")
+    try:
+        return postgres.connect(
+            user=username, password=password, host=host, port=int(port), database=_validate_database(database), timeout=5
+        )
+    except (ValueError, TypeError):
+        raise ValueError("Host, port, username, password, and database are required") from None
+    except Exception as exc:
+        raise RuntimeError(f"Could not connect to PostgreSQL: {exc}") from exc
+
+
+def _mongo_connect(host: str, port: int, username: str, password: str):
+    if MongoClient is None:
+        raise RuntimeError("MongoDB support requires pymongo")
+    if bool(username) != bool(password):
+        raise ValueError("MongoDB username and password must both be provided, or both be empty")
+    try:
+        settings: dict[str, Any] = {
+            "host": host, "port": int(port), "serverSelectionTimeoutMS": 5000, "connectTimeoutMS": 5000
+        }
+        if username:
+            settings.update(username=username, password=password)
+        client = MongoClient(**settings)
+        client.admin.command("ping")
+        return client
+    except (ValueError, TypeError):
+        raise ValueError("Host and port are required") from None
+    except Exception as exc:
+        raise RuntimeError(f"Could not connect to MongoDB: {exc}") from exc
+
+
+def connect_test(host: str, port: int, username: str, password: str, db_type: str = "mysql") -> bool:
+    """Return True when the supplied connection details work."""
+    db_type = _database_type(db_type)
+    if db_type == "mysql":
+        connection = _mysql_connect(host, port, username, password)
+        connection.close()
+    elif db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, password, "postgres")
+        connection.close()
+    else:
+        client = _mongo_connect(host, port, username, password)
+        client.close()
     return True
 
 
-def list_databases(host: str, port: int, username: str, password: str) -> list[str]:
-    """List user databases, excluding MySQL's system databases."""
-    connection = _connect(host, port, username, password)
+def list_databases(host: str, port: int, username: str, password: str, db_type: str = "mysql") -> list[str]:
+    """List non-system databases for the selected database type."""
+    db_type = _database_type(db_type)
+    if db_type == "mysql":
+        connection = _mysql_connect(host, port, username, password)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SHOW DATABASES")
+            system = {"information_schema", "mysql", "performance_schema", "sys"}
+            return [row[0] for row in cursor.fetchall() if row[0].lower() not in system]
+        except MySQLError as exc:
+            raise RuntimeError(f"Could not list MySQL databases: {exc.msg}") from exc
+        finally:
+            connection.close()
+    if db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, password, "postgres")
+        try:
+            cursor = connection.cursor()
+            cursor.execute(
+                "SELECT datname FROM pg_database WHERE datallowconn = TRUE AND NOT datistemplate "
+                "AND datname NOT IN (%s, %s) ORDER BY datname", ("postgres", "rdsadmin")
+            )
+            return [row[0] for row in cursor.fetchall()]
+        except Exception as exc:
+            raise RuntimeError(f"Could not list PostgreSQL databases: {exc}") from exc
+        finally:
+            connection.close()
+    client = _mongo_connect(host, port, username, password)
     try:
-        cursor = connection.cursor()
-        cursor.execute("SHOW DATABASES")
-        system = {"information_schema", "mysql", "performance_schema", "sys"}
-        return [row[0] for row in cursor.fetchall() if row[0].lower() not in system]
-    except Error as exc:
-        raise RuntimeError(f"Could not list databases: {exc.msg}") from exc
+        return sorted(name for name in client.list_database_names() if name not in {"admin", "config", "local"})
+    except Exception as exc:
+        raise RuntimeError(f"Could not list MongoDB databases: {exc}") from exc
     finally:
-        connection.close()
+        client.close()
 
 
-def create_database(host: str, port: int, username: str, password: str, database: str) -> None:
+def create_database(host: str, port: int, username: str, password: str, database: str, db_type: str = "mysql") -> None:
     """Create a database, failing clearly if it already exists."""
     database = _validate_database(database)
-    connection = _connect(host, port, username, password)
+    db_type = _database_type(db_type)
+    if db_type == "mysql":
+        connection = _mysql_connect(host, port, username, password)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = %s", (database,))
+            if cursor.fetchone():
+                raise RuntimeError(f"Database '{database}' already exists")
+            cursor.execute(f"CREATE DATABASE `{database}`")
+            connection.commit()
+        except RuntimeError:
+            raise
+        except MySQLError as exc:
+            if exc.errno == 1007:
+                raise RuntimeError(f"Database '{database}' already exists") from exc
+            raise RuntimeError(f"Could not create MySQL database '{database}': {exc.msg}") from exc
+        finally:
+            connection.close()
+        return
+    if db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, password, "postgres")
+        try:
+            # CREATE DATABASE is not allowed inside a PostgreSQL transaction.
+            connection.autocommit = True
+            cursor = connection.cursor()
+            cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,))
+            if cursor.fetchone():
+                raise RuntimeError(f"Database '{database}' already exists")
+            cursor.execute(f'CREATE DATABASE "{database}"')
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            if "already exists" in str(exc).lower():
+                raise RuntimeError(f"Database '{database}' already exists") from exc
+            raise RuntimeError(f"Could not create PostgreSQL database '{database}': {exc}") from exc
+        finally:
+            connection.close()
+        return
+    client = _mongo_connect(host, port, username, password)
     try:
-        cursor = connection.cursor()
-        cursor.execute("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = %s", (database,))
-        if cursor.fetchone():
+        if database in client.list_database_names():
             raise RuntimeError(f"Database '{database}' already exists")
-        cursor.execute(f"CREATE DATABASE `{database}`")
-        connection.commit()
+        database_handle = client[database]
+        database_handle.create_collection("app_users")
+        database_handle.app_users.create_index("email", unique=True)
     except RuntimeError:
         raise
-    except Error as exc:
-        if exc.errno == 1007:
-            raise RuntimeError(f"Database '{database}' already exists") from exc
-        raise RuntimeError(f"Could not create database '{database}': {exc.msg}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Could not create MongoDB database '{database}': {exc}") from exc
     finally:
-        connection.close()
+        client.close()
 
 
 def _password_hash(password: str) -> str:
@@ -85,28 +206,69 @@ def _password_hash(password: str) -> str:
     return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
 
 
+def _ensure_mongo_users(database_handle):
+    if "app_users" not in database_handle.list_collection_names():
+        database_handle.create_collection("app_users")
+    collection = database_handle.app_users
+    collection.create_index("email", unique=True)
+    return collection
+
+
 def save_user(
-    host: str,
-    port: int,
-    username: str,
-    db_password: str,
-    database: str,
-    user_username: str,
-    email: str,
-    password: str,
+    host: str, port: int, username: str, db_password: str, database: str, user_username: str, email: str,
+    password: str, db_type: str = "mysql"
 ) -> None:
-    """Create app_users if needed and save one user without exposing its password."""
+    """Save a user with a salted PBKDF2 hash and never return the hash."""
     if not user_username or not email or not password:
         raise ValueError("Username, email, and password are required")
-    connection = _connect(host, port, username, db_password, database)
+    database = _validate_database(database)
+    db_type = _database_type(db_type)
+    if db_type == "mongodb":
+        client = _mongo_connect(host, port, username, db_password)
+        try:
+            collection = _ensure_mongo_users(client[database])
+            collection.insert_one({
+                "username": user_username, "email": email, "password_hash": _password_hash(password),
+                "created_at": datetime.utcnow(),
+            })
+        except DuplicateKeyError as exc:
+            raise RuntimeError(f"A user with email '{email}' already exists") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Could not save MongoDB user: {exc}") from exc
+        finally:
+            client.close()
+        return
+    if db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, db_password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(
+                """CREATE TABLE IF NOT EXISTS app_users (
+                    id BIGSERIAL PRIMARY KEY, username VARCHAR(255) NOT NULL,
+                    email VARCHAR(255) NOT NULL UNIQUE, password_hash VARCHAR(255) NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
+            cursor.execute(
+                "INSERT INTO app_users (username, email, password_hash) VALUES (%s, %s, %s)",
+                (user_username, email, _password_hash(password)),
+            )
+            connection.commit()
+        except Exception as exc:
+            connection.rollback()
+            if "23505" in str(getattr(exc, "sqlstate", "")) or "duplicate key" in str(exc).lower():
+                raise RuntimeError(f"A user with email '{email}' already exists") from exc
+            raise RuntimeError(f"Could not save PostgreSQL user: {exc}") from exc
+        finally:
+            connection.close()
+        return
+    connection = _mysql_connect(host, port, username, db_password, database)
     try:
         cursor = connection.cursor()
         cursor.execute(
             """CREATE TABLE IF NOT EXISTS app_users (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                username VARCHAR(255) NOT NULL,
-                email VARCHAR(255) NOT NULL UNIQUE,
-                password_hash VARCHAR(255) NOT NULL,
+                id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(255) NOT NULL,
+                email VARCHAR(255) NOT NULL UNIQUE, password_hash VARCHAR(255) NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )"""
         )
@@ -115,26 +277,59 @@ def save_user(
             (user_username, email, _password_hash(password)),
         )
         connection.commit()
-    except Error as exc:
+    except MySQLError as exc:
         connection.rollback()
         if exc.errno == 1062:
             raise RuntimeError(f"A user with email '{email}' already exists") from exc
-        raise RuntimeError(f"Could not save user: {exc.msg}") from exc
+        raise RuntimeError(f"Could not save MySQL user: {exc.msg}") from exc
     finally:
         connection.close()
 
 
-def list_users(host: str, port: int, username: str, db_password: str, database: str) -> list[dict[str, Any]]:
-    """Return users without password hashes."""
-    connection = _connect(host, port, username, db_password, database)
+def list_users(
+    host: str, port: int, username: str, db_password: str, database: str, db_type: str = "mysql"
+) -> list[dict[str, Any]]:
+    """Return usernames, emails, and dates without password hashes."""
+    database = _validate_database(database)
+    db_type = _database_type(db_type)
+    if db_type == "mongodb":
+        client = _mongo_connect(host, port, username, db_password)
+        try:
+            database_handle = client[database]
+            if "app_users" not in database_handle.list_collection_names():
+                return []
+            return list(database_handle.app_users.find(
+                {}, {"_id": 0, "username": 1, "email": 1, "created_at": 1}
+            ).sort("created_at", 1))
+        except Exception as exc:
+            raise RuntimeError(f"Could not list MongoDB users: {exc}") from exc
+        finally:
+            client.close()
+    if db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, db_password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(
+                "SELECT EXISTS (SELECT FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = 'app_users')"
+            )
+            if not cursor.fetchone()[0]:
+                return []
+            cursor.execute("SELECT username, email, created_at FROM app_users ORDER BY id")
+            return [{"username": row[0], "email": row[1], "created_at": row[2]} for row in cursor.fetchall()]
+        except Exception as exc:
+            raise RuntimeError(f"Could not list PostgreSQL users: {exc}") from exc
+        finally:
+            connection.close()
+    connection = _mysql_connect(host, port, username, db_password, database)
     try:
         cursor = connection.cursor(dictionary=True)
         cursor.execute("SHOW TABLES LIKE 'app_users'")
         if not cursor.fetchone():
             return []
-        cursor.execute("SELECT id, username, email, created_at FROM app_users ORDER BY id")
+        cursor.execute("SELECT username, email, created_at FROM app_users ORDER BY id")
         return list(cursor.fetchall())
-    except Error as exc:
-        raise RuntimeError(f"Could not list users: {exc.msg}") from exc
+    except MySQLError as exc:
+        raise RuntimeError(f"Could not list MySQL users: {exc.msg}") from exc
     finally:
         connection.close()
