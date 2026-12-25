@@ -1,6 +1,7 @@
 """Tkinter entry point for the MySQL database manager."""
 
 import json
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -10,6 +11,8 @@ import db
 
 
 HOSTS_FILE = Path(__file__).with_name("hosts.json")
+DATABASE_NAME = re.compile(r"^[A-Za-z0-9_]+$")
+EMAIL_FORMAT = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def load_hosts() -> list[dict]:
@@ -102,6 +105,197 @@ class PasswordDialog(tk.Toplevel):
         self.destroy()
 
 
+class DatabaseNameDialog(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, on_submit):
+        super().__init__(parent)
+        self.on_submit = on_submit
+        self.title("Create New Database")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        ttk.Label(self, text="Database name").grid(row=0, column=0, padx=10, pady=10)
+        self.name = ttk.Entry(self, width=30)
+        self.name.grid(row=0, column=1, padx=10, pady=10)
+        buttons = ttk.Frame(self)
+        buttons.grid(row=1, column=0, columnspan=2, pady=(0, 10))
+        ttk.Button(buttons, text="Create", command=self.submit).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="left", padx=5)
+        self.bind("<Return>", lambda _event: self.submit())
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.name.focus_set()
+
+    def submit(self) -> None:
+        name = self.name.get().strip()
+        if not name:
+            messagebox.showerror("Missing name", "Enter a database name.", parent=self)
+        elif not DATABASE_NAME.fullmatch(name):
+            messagebox.showerror(
+                "Invalid name", "Database names may contain only letters, numbers, and underscores.", parent=self
+            )
+        else:
+            self.on_submit(name)
+            self.destroy()
+
+
+class DatabaseWindow(tk.Toplevel):
+    def __init__(self, parent: tk.Misc, host: dict, db_password: str):
+        super().__init__(parent)
+        self.host = host
+        self.db_password = db_password
+        self.title(f"Databases — {host['name']}")
+        self.geometry("620x430")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        ttk.Label(self, text=f"Connected to {host['host']}:{host['port']}", font=("TkDefaultFont", 12, "bold")).pack(
+            pady=(12, 8)
+        )
+        self.databases = tk.Listbox(self, height=8)
+        self.databases.pack(fill="x", padx=12)
+        self.databases.bind("<<ListboxSelect>>", self.database_selected)
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=12, pady=8)
+        ttk.Button(buttons, text="Create New Database", command=self.create_database).pack(side="left")
+        ttk.Button(buttons, text="Back", command=self.close).pack(side="right")
+
+        self.form = ttk.LabelFrame(self, text="Add user")
+        self.form.pack(fill="x", padx=12, pady=(0, 12))
+        self.form_entries: dict[str, ttk.Entry] = {}
+        for row, label in enumerate(("Username", "Email", "Password")):
+            ttk.Label(self.form, text=label).grid(row=row, column=0, padx=10, pady=6, sticky="w")
+            entry = ttk.Entry(self.form, width=35, show="*" if label == "Password" else "")
+            entry.grid(row=row, column=1, padx=10, pady=6, sticky="ew")
+            self.form_entries[label] = entry
+        self.form.columnconfigure(1, weight=1)
+        self.selected_database: str | None = None
+        self.save_button = ttk.Button(self.form, text="Save User", command=self.save_user)
+        self.save_button.grid(row=3, column=0, columnspan=2, pady=(4, 10))
+        self.form.pack_forget()
+        self.load_databases()
+
+    def close(self) -> None:
+        self.destroy()
+
+    def _alive(self) -> bool:
+        return bool(self.winfo_exists())
+
+    def load_databases(self, select_name: str | None = None) -> None:
+        self.config(cursor="watch")
+        thread = threading.Thread(target=self.fetch_databases, args=(select_name,), daemon=True)
+        thread.start()
+
+    def fetch_databases(self, select_name: str | None) -> None:
+        try:
+            databases = db.list_databases(
+                self.host["host"], self.host["port"], self.host["db_user"], self.db_password
+            )
+        except Exception as exc:
+            self.after(0, self.database_error, str(exc))
+        else:
+            self.after(0, self.show_databases, databases, select_name)
+
+    def show_databases(self, databases: list[str], select_name: str | None) -> None:
+        if not self._alive():
+            return
+        self.config(cursor="")
+        self.databases.delete(0, tk.END)
+        for database in databases:
+            self.databases.insert(tk.END, database)
+        if select_name in databases:
+            index = databases.index(select_name)
+            self.databases.selection_set(index)
+            self.databases.activate(index)
+            self.show_user_form(select_name)
+
+    def database_error(self, error: str) -> None:
+        if self._alive():
+            self.config(cursor="")
+            messagebox.showerror("Database error", error, parent=self)
+
+    def database_selected(self, _event=None) -> None:
+        selection = self.databases.curselection()
+        if selection:
+            self.show_user_form(self.databases.get(selection[0]))
+
+    def show_user_form(self, database: str) -> None:
+        self.selected_database = database
+        self.form.configure(text=f"Add user to {database}")
+        self.form.pack(fill="x", padx=12, pady=(0, 12))
+        self.form_entries["Username"].focus_set()
+
+    def create_database(self) -> None:
+        DatabaseNameDialog(self, self.start_create_database)
+
+    def start_create_database(self, database: str) -> None:
+        self.config(cursor="watch")
+        thread = threading.Thread(target=self.create_database_in_background, args=(database,), daemon=True)
+        thread.start()
+
+    def create_database_in_background(self, database: str) -> None:
+        try:
+            db.create_database(
+                self.host["host"], self.host["port"], self.host["db_user"], self.db_password, database
+            )
+        except Exception as exc:
+            self.after(0, self.database_error, str(exc))
+        else:
+            self.after(0, self.database_created, database)
+
+    def database_created(self, database: str) -> None:
+        if self._alive():
+            messagebox.showinfo("Database created", f"Database '{database}' was created.", parent=self)
+            self.load_databases(database)
+
+    def save_user(self) -> None:
+        database = self.selected_database
+        values = {label: entry.get().strip() for label, entry in self.form_entries.items()}
+        if not database:
+            messagebox.showerror("No database selected", "Select a database first.", parent=self)
+            return
+        if not all(values.values()):
+            messagebox.showerror("Missing fields", "Username, email, and password are required.", parent=self)
+            return
+        if not EMAIL_FORMAT.fullmatch(values["Email"]):
+            messagebox.showerror("Invalid email", "Enter a valid email address.", parent=self)
+            return
+        self.config(cursor="watch")
+        self.save_button.configure(state="disabled")
+        thread = threading.Thread(target=self.save_user_in_background, args=(database, values), daemon=True)
+        thread.start()
+
+    def save_user_in_background(self, database: str, values: dict[str, str]) -> None:
+        try:
+            db.save_user(
+                self.host["host"],
+                self.host["port"],
+                self.host["db_user"],
+                self.db_password,
+                database,
+                values["Username"],
+                values["Email"],
+                values["Password"],
+            )
+        except Exception as exc:
+            self.after(0, self.user_save_failed, str(exc))
+        else:
+            self.after(0, self.user_saved)
+
+    def user_save_failed(self, error: str) -> None:
+        if self._alive():
+            self.config(cursor="")
+            self.save_button.configure(state="normal")
+            messagebox.showerror("Save failed", error, parent=self)
+
+    def user_saved(self) -> None:
+        if not self._alive():
+            return
+        self.config(cursor="")
+        self.save_button.configure(state="normal")
+        for entry in self.form_entries.values():
+            entry.delete(0, tk.END)
+        messagebox.showinfo("User saved", "The user was saved successfully.", parent=self)
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -173,19 +367,15 @@ class App:
         except Exception as exc:
             self.root.after(0, self.connection_failed, str(exc))
         else:
-            self.root.after(0, self.open_database_screen, host)
+            self.root.after(0, self.open_database_screen, host, password)
 
     def connection_failed(self, error: str) -> None:
         self.root.config(cursor="")
         messagebox.showerror("Connection failed", error, parent=self.root)
 
-    def open_database_screen(self, host: dict) -> None:
+    def open_database_screen(self, host: dict, password: str) -> None:
         self.root.config(cursor="")
-        screen = tk.Toplevel(self.root)
-        screen.title(f"Databases — {host['name']}")
-        screen.geometry("480x240")
-        ttk.Label(screen, text=f"Connected to {host['host']}:{host['port']}", font=("TkDefaultFont", 12, "bold")).pack(pady=(35, 10))
-        ttk.Label(screen, text="Database screen coming soon.").pack()
+        DatabaseWindow(self.root, host, password)
 
     def load(self) -> None:
         try:
