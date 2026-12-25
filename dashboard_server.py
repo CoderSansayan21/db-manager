@@ -33,7 +33,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if request.path in ("/", "/index.html"):
             self.send_file()
         elif request.path == "/api/data":
-            self.send_data(parse_qs(request.query).get("token", [""])[0])
+            self.send_data(parse_qs(request.query))
+        elif request.path == "/api/databases":
+            self.send_databases(parse_qs(request.query).get("token", [""])[0])
+        elif request.path == "/api/objects":
+            self.send_objects(parse_qs(request.query))
+        elif request.path == "/api/records":
+            self.send_records(parse_qs(request.query))
         else:
             self.send_error(404, "Not found")
 
@@ -49,15 +55,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def send_data(self, token: str) -> None:
-        expected = self.server.state["token"]
-        if not token or not hmac.compare_digest(token, expected):
-            self.send_json({"error": "Unauthorized"}, 401)
+    def send_data(self, query: dict[str, list[str]]) -> None:
+        if not self.authorized(query.get("token", [""])[0]):
             return
         try:
             state = self.server.state
+            database = query.get("database", [state["database"]])[0]
+            if database != state["database"]:
+                available = db.list_databases(
+                    state["host"], state["port"], state["db_user"], state["password"], state["db_type"]
+                )
+                if database not in available:
+                    self.send_json({"error": "Database is not available"}, 400)
+                    return
             users = db.list_users(
-                state["host"], state["port"], state["db_user"], state["password"], state["database"], state["db_type"]
+                state["host"], state["port"], state["db_user"], state["password"], database, state["db_type"]
             )
             safe_users = [
                 {
@@ -71,11 +83,77 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {
                     "host_name": state["host_name"],
                     "database_type": state["db_type"],
-                    "database": state["database"],
+                    "database": database,
                     "total_users": len(safe_users),
                     "users": safe_users,
                 }
             )
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, 500)
+
+    def authorized(self, token: str) -> bool:
+        expected = self.server.state["token"]
+        if token and hmac.compare_digest(token, expected):
+            return True
+        self.send_json({"error": "Unauthorized"}, 401)
+        return False
+
+    def request_state(self, query: dict[str, list[str]]) -> tuple[dict, str] | None:
+        if not self.authorized(query.get("token", [""])[0]):
+            return None
+        database = query.get("database", [""])[0]
+        if not database:
+            self.send_json({"error": "Database is required"}, 400)
+            return None
+        return self.server.state, database
+
+    def send_databases(self, token: str) -> None:
+        if not self.authorized(token):
+            return
+        try:
+            state = self.server.state
+            databases = db.list_databases(
+                state["host"], state["port"], state["db_user"], state["password"], state["db_type"]
+            )
+            self.send_json({"databases": databases})
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, 500)
+
+    def send_objects(self, query: dict[str, list[str]]) -> None:
+        state_and_database = self.request_state(query)
+        if state_and_database is None:
+            return
+        state, database = state_and_database
+        try:
+            objects = db.list_objects(
+                state["host"], state["port"], state["db_user"], state["password"], database, state["db_type"]
+            )
+            self.send_json({"database": database, "objects": objects})
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, 500)
+
+    def send_records(self, query: dict[str, list[str]]) -> None:
+        state_and_database = self.request_state(query)
+        if state_and_database is None:
+            return
+        state, database = state_and_database
+        object_name = query.get("object", [""])[0]
+        if not object_name:
+            self.send_json({"error": "Table or collection is required"}, 400)
+            return
+        try:
+            objects = db.list_objects(
+                state["host"], state["port"], state["db_user"], state["password"], database, state["db_type"]
+            )
+            if object_name not in objects:
+                self.send_json({"error": "Table or collection is not available"}, 400)
+                return
+            result = db.list_records(
+                state["host"], state["port"], state["db_user"], state["password"], database, object_name,
+                query.get("search", [""])[0], query.get("page", ["1"])[0], query.get("page_size", ["50"])[0],
+                state["db_type"]
+            )
+            self.send_json(result)
         except Exception as exc:
             self.send_json({"error": str(exc)}, 500)
 

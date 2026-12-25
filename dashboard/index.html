@@ -3,28 +3,32 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Database Users</title>
+    <title>Database Dashboard</title>
     <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <style>
       :root { color: #172033; background: #f4f7fb; font-family: Arial, sans-serif; }
       body { margin: 0; }
-      main { max-width: 980px; margin: 0 auto; padding: 38px 22px; }
-      h1 { margin: 0 0 8px; font-size: 30px; }
-      .muted { color: #697386; }
-      .cards { display: flex; gap: 14px; margin: 26px 0; }
-      .card, .panel { background: white; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 5px 18px #1720330d; }
-      .card { padding: 18px 22px; min-width: 150px; }
-      .number { display: block; font-size: 28px; font-weight: bold; margin-top: 7px; }
-      .panel { padding: 20px; }
-      input { width: 100%; box-sizing: border-box; padding: 11px 12px; border: 1px solid #cbd5e1; border-radius: 7px; margin-bottom: 16px; font-size: 15px; }
+      main { max-width: 1100px; margin: 0 auto; padding: 38px 22px; }
+      h1, h2 { margin: 0 0 18px; }
+      h1 { font-size: 30px; }
+      h2 { font-size: 20px; }
+      .panel { background: white; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin-top: 22px; box-shadow: 0 5px 18px #1720330d; }
+      .total { font-size: 20px; }
+      .controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+      select, input { box-sizing: border-box; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 15px; background: white; }
+      select { min-width: 220px; }
+      input { width: 100%; margin-bottom: 16px; }
+      .objects { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+      .object { cursor: pointer; }
+      .object.selected { color: white; background: #2563eb; border-color: #2563eb; }
       table { width: 100%; border-collapse: collapse; }
-      th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #edf0f4; }
+      .table-wrap { overflow-x: auto; }
+      th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #edf0f4; max-width: 360px; word-break: break-word; }
       th { color: #697386; font-size: 13px; text-transform: uppercase; }
       .message { padding: 30px; text-align: center; color: #697386; }
       .error { color: #b42318; }
-      @media (max-width: 650px) { .cards { flex-direction: column; } .panel { overflow-x: auto; } table { min-width: 600px; } }
     </style>
   </head>
   <body>
@@ -33,51 +37,115 @@
       const { useEffect, useMemo, useState } = React;
 
       function Dashboard() {
+        const token = new URLSearchParams(window.location.search).get('token') || '';
         const [data, setData] = useState(null);
+        const [databases, setDatabases] = useState([]);
+        const [selectedDatabase, setSelectedDatabase] = useState('');
+        const [objects, setObjects] = useState([]);
+        const [selectedObject, setSelectedObject] = useState('');
+        const [records, setRecords] = useState(null);
         const [search, setSearch] = useState('');
         const [error, setError] = useState('');
+        const [objectsError, setObjectsError] = useState('');
+        const [recordsError, setRecordsError] = useState('');
+        const [loading, setLoading] = useState(true);
+        const [objectsLoading, setObjectsLoading] = useState(false);
+        const [recordsLoading, setRecordsLoading] = useState(false);
+
+        async function getJson(path, params = {}) {
+          const query = new URLSearchParams({ token, ...params });
+          const response = await fetch(`${path}?${query}`);
+          const body = await response.json();
+          if (!response.ok) throw new Error(body.error || 'Could not load data.');
+          return body;
+        }
 
         useEffect(() => {
-          const token = new URLSearchParams(window.location.search).get('token');
-          if (!token) { setError('Dashboard token is missing.'); return; }
-          fetch('/api/data?token=' + encodeURIComponent(token))
-            .then(async response => {
-              const body = await response.json();
-              if (!response.ok) throw new Error(body.error || 'Could not load dashboard data.');
-              return body;
+          if (!token) { setError('Dashboard token is missing.'); setLoading(false); return; }
+          Promise.all([getJson('/api/data'), getJson('/api/databases')])
+            .then(([userData, databaseData]) => {
+              setData(userData);
+              setDatabases(databaseData.databases || []);
+              const current = userData.database && databaseData.databases.includes(userData.database)
+                ? userData.database : (databaseData.databases || [])[0] || '';
+              setSelectedDatabase(current);
             })
-            .then(setData)
-            .catch(err => setError(err.message));
+            .catch(err => setError(err.message))
+            .finally(() => setLoading(false));
         }, []);
 
-        const users = useMemo(() => {
-          if (!data) return [];
-          const query = search.toLowerCase();
-          return data.users.filter(user =>
-            user.username.toLowerCase().includes(query) || user.email.toLowerCase().includes(query)
-          );
-        }, [data, search]);
+        useEffect(() => {
+          if (!selectedDatabase) { setObjects([]); setSelectedObject(''); setRecords(null); return; }
+          setObjectsLoading(true); setObjectsError(''); setSelectedObject(''); setRecords(null);
+          getJson('/api/data', { database: selectedDatabase }).then(setData).catch(err => setError(err.message));
+          getJson('/api/objects', { database: selectedDatabase })
+            .then(body => setObjects(body.objects || []))
+            .catch(err => setObjectsError(err.message))
+            .finally(() => setObjectsLoading(false));
+        }, [selectedDatabase]);
 
+        useEffect(() => {
+          if (!selectedDatabase || !selectedObject) { setRecords(null); return; }
+          setRecordsLoading(true); setRecordsError('');
+          getJson('/api/records', {
+            database: selectedDatabase, object: selectedObject, search, page: '1', page_size: '100'
+          })
+            .then(setRecords)
+            .catch(err => setRecordsError(err.message))
+            .finally(() => setRecordsLoading(false));
+        }, [selectedDatabase, selectedObject, search]);
+
+        const users = useMemo(() => data ? data.users : [], [data]);
+
+        if (loading) return <main><div className="panel message">Loading dashboard…</div></main>;
         if (error) return <main><div className="panel message error">{error}</div></main>;
-        if (!data) return <main><div className="panel message">Loading dashboard…</div></main>;
         return (
           <main>
-            <div className="muted">MySQL host</div>
-            <h1>{data.host_name}</h1>
-            <div className="muted">Database: {data.database}</div>
-            <div className="cards">
-              <div className="card"><span className="muted">Total users</span><span className="number">{data.total_users}</span></div>
-              <div className="card"><span className="muted">Showing</span><span className="number">{users.length}</span></div>
-            </div>
+            <h1>{selectedDatabase || data.database}</h1>
+            <div className="total">Total users: {data.total_users}</div>
+
             <section className="panel">
-              <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search username or email" />
-              {users.length === 0 ? <div className="message">No users found.</div> :
-                <table><thead><tr><th>Username</th><th>Email</th><th>Created date</th></tr></thead>
-                  <tbody>{users.map((user, index) => <tr key={index}><td>{user.username}</td><td>{user.email}</td><td>{user.created_at}</td></tr>)}</tbody>
-                </table>}
+              <h2>Data</h2>
+              <div className="controls">
+                <select value={selectedDatabase} onChange={event => setSelectedDatabase(event.target.value)}>
+                  <option value="">Select a database</option>
+                  {databases.map(database => <option key={database} value={database}>{database}</option>)}
+                </select>
+              </div>
+              {objectsLoading && <div className="message">Loading tables and collections…</div>}
+              {objectsError && <div className="message error">{objectsError}</div>}
+              {!objectsLoading && !objectsError && selectedDatabase && !objects.length && <div className="message">No tables</div>}
+              {!objectsLoading && !objectsError && objects.length > 0 &&
+                <div className="objects">{objects.map(object =>
+                  <button key={object} className={`object${selectedObject === object ? ' selected' : ''}`} onClick={() => { setSelectedObject(object); setSearch(''); }}>
+                    {object}
+                  </button>
+                )}</div>}
+              {selectedObject && <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search rows" />}
+              {recordsLoading && <div className="message">Loading data…</div>}
+              {recordsError && <div className="message error">{recordsError}</div>}
+              {!recordsLoading && !recordsError && records && records.records.length === 0 && <div className="message">No data</div>}
+              {!recordsLoading && !recordsError && records && records.records.length > 0 &&
+                <div className="table-wrap"><table><thead><tr>{records.fields.map(field => <th key={field}>{field}</th>)}</tr></thead>
+                  <tbody>{records.records.map((record, index) => <tr key={index}>{records.fields.map(field => <td key={field}>{formatValue(record[field])}</td>)}</tr>)}</tbody>
+                </table></div>}
+            </section>
+
+            <section className="panel">
+              <h2>Application Users</h2>
+              {users.length === 0 ? <div className="message">No users yet</div> :
+                <div className="table-wrap"><table><thead><tr><th>Username</th><th>Email</th></tr></thead>
+                  <tbody>{users.map((user, index) => <tr key={index}><td>{user.username}</td><td>{user.email}</td></tr>)}</tbody>
+                </table></div>}
             </section>
           </main>
         );
+      }
+
+      function formatValue(value) {
+        if (value === null || value === undefined) return '';
+        if (typeof value === 'object') return JSON.stringify(value);
+        return String(value);
       }
 
       ReactDOM.createRoot(document.getElementById('root')).render(<Dashboard />);

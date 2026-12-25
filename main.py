@@ -68,7 +68,7 @@ class HostDialog(tk.Toplevel):
             entry = ttk.Entry(self, width=30)
             entry.grid(row=row, column=1, padx=10, pady=6)
             self.entries[label] = entry
-        self.entries["Port"].insert(0, "3306")
+        self.entries["Port"].insert(0, str(DEFAULT_PORTS.get(initial_type, 3306)))
 
         buttons = ttk.Frame(self)
         buttons.grid(row=len(fields) + 1, column=0, columnspan=2, pady=(4, 10))
@@ -180,6 +180,7 @@ class DatabaseWindow(tk.Toplevel):
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", padx=12, pady=8)
         ttk.Button(buttons, text="Create New Database", command=self.create_database).pack(side="left")
+        ttk.Button(buttons, text="View Data", command=self.view_data).pack(side="left", padx=6)
         ttk.Button(buttons, text="Back", command=self.close).pack(side="right")
 
         self.form = ttk.LabelFrame(self, text="Add user")
@@ -251,6 +252,19 @@ class DatabaseWindow(tk.Toplevel):
     def create_database(self) -> None:
         DatabaseNameDialog(self, self.start_create_database)
 
+    def view_data(self) -> None:
+        if not self.selected_database:
+            messagebox.showinfo("No database selected", "Select a database first.", parent=self)
+            return
+        self.open_dashboard()
+
+    def open_dashboard(self) -> None:
+        try:
+            dashboard_url = dashboard_server.start_server(self.host, self.db_password, self.selected_database)
+            webbrowser.open(dashboard_url)
+        except Exception as exc:
+            messagebox.showerror("Dashboard error", str(exc), parent=self)
+
     def start_create_database(self, database: str) -> None:
         self.config(cursor="watch")
         thread = threading.Thread(target=self.create_database_in_background, args=(database,), daemon=True)
@@ -321,17 +335,13 @@ class DatabaseWindow(tk.Toplevel):
         for entry in self.form_entries.values():
             entry.delete(0, tk.END)
         messagebox.showinfo("User saved", "The user was saved successfully.", parent=self)
-        try:
-            dashboard_url = dashboard_server.start_server(self.host, self.db_password, self.selected_database)
-            webbrowser.open(dashboard_url)
-        except Exception as exc:
-            messagebox.showerror("Dashboard error", str(exc), parent=self)
+        self.open_dashboard()
 
 
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("MySQL Database Manager")
+        self.root.title("Database Manager")
         self.root.geometry("560x360")
         self.hosts: list[dict] = []
         type_frame = ttk.Frame(root)

@@ -3,7 +3,7 @@
 import hashlib
 import re
 import secrets
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 try:
@@ -196,6 +196,184 @@ def create_database(host: str, port: int, username: str, password: str, database
         raise
     except Exception as exc:
         raise RuntimeError(f"Could not create MongoDB database '{database}': {exc}") from exc
+    finally:
+        client.close()
+
+
+def _valid_object_name(name: str, allow_schema: bool = False) -> str:
+    parts = name.split(".") if allow_schema else [name]
+    if not parts or any(not _DATABASE_NAME.fullmatch(part) for part in parts):
+        raise ValueError("Table or collection name contains invalid characters")
+    return name
+
+
+def _valid_collection_name(name: str) -> str:
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError("Collection name is invalid")
+    return name
+
+
+def _quote_identifier(name: str, quote: str) -> str:
+    return quote + name.replace(quote, quote + quote) + quote
+
+
+def _quote_postgres_object(name: str) -> str:
+    _valid_object_name(name, allow_schema=True)
+    return ".".join(_quote_identifier(part, '"') for part in name.split("."))
+
+
+def _sensitive_field(name: Any) -> bool:
+    field_name = str(name).lower()
+    return any(term in field_name for term in ("password", "passwd", "hash", "salt", "token", "secret"))
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat(sep=" ") if isinstance(value, datetime) else value.isoformat()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items() if not _sensitive_field(key)}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _safe_record(record: dict[str, Any]) -> dict[str, Any]:
+    return _json_value(record)
+
+
+def list_objects(host: str, port: int, username: str, password: str, database: str, db_type: str = "mysql") -> list[str]:
+    """List tables or collections without modifying the selected database."""
+    database = _validate_database(database)
+    db_type = _database_type(db_type)
+    if db_type == "mysql":
+        connection = _mysql_connect(host, port, username, password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute("SHOW TABLES")
+            return [row[0] for row in cursor.fetchall()]
+        except MySQLError as exc:
+            raise RuntimeError(f"Could not list MySQL tables: {exc.msg}") from exc
+        finally:
+            connection.close()
+    if db_type == "postgresql":
+        connection = _postgres_connect(host, port, username, password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(
+                "SELECT table_schema, table_name FROM information_schema.tables "
+                "WHERE table_type = 'BASE TABLE' AND table_schema NOT IN (%s, %s) "
+                "ORDER BY table_schema, table_name", ("pg_catalog", "information_schema")
+            )
+            return [f"{row[0]}.{row[1]}" for row in cursor.fetchall()]
+        except Exception as exc:
+            raise RuntimeError(f"Could not list PostgreSQL tables: {exc}") from exc
+        finally:
+            connection.close()
+    client = _mongo_connect(host, port, username, password)
+    try:
+        return sorted(client[database].list_collection_names())
+    except Exception as exc:
+        raise RuntimeError(f"Could not list MongoDB collections: {exc}") from exc
+    finally:
+        client.close()
+
+
+def list_records(
+    host: str, port: int, username: str, password: str, database: str, object_name: str,
+    search: str = "", page: int = 1, page_size: int = 50, db_type: str = "mysql"
+) -> dict[str, Any]:
+    """Read a page of table/collection records and dynamic field names."""
+    database = _validate_database(database)
+    db_type = _database_type(db_type)
+    try:
+        page = max(1, int(page))
+        page_size = min(100, max(1, int(page_size)))
+    except (TypeError, ValueError):
+        raise ValueError("Page and page size must be numbers") from None
+    search = str(search or "")[:200]
+    offset = (page - 1) * page_size
+
+    if db_type == "mysql":
+        table = _valid_object_name(object_name)
+        connection = _mysql_connect(host, port, username, password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(f"SHOW COLUMNS FROM {_quote_identifier(table, '`')}")
+            fields = [row[0] for row in cursor.fetchall() if not _sensitive_field(row[0])]
+            if not fields:
+                return {"fields": [], "records": [], "total": 0, "page": page, "page_size": page_size}
+            quoted_fields = ", ".join(_quote_identifier(field, "`") for field in fields)
+            where = ""
+            params: list[Any] = []
+            if search:
+                where = " WHERE " + " OR ".join(f"CAST({_quote_identifier(field, '`')} AS CHAR) LIKE %s" for field in fields)
+                params = [f"%{search}%"] * len(fields)
+            cursor.execute(f"SELECT COUNT(*) FROM {_quote_identifier(table, '`')}{where}", params)
+            total = cursor.fetchone()[0]
+            cursor.execute(
+                f"SELECT {quoted_fields} FROM {_quote_identifier(table, '`')}{where} LIMIT %s OFFSET %s",
+                params + [page_size, offset],
+            )
+            records = [dict(zip(fields, row)) for row in cursor.fetchall()]
+            return {"fields": fields, "records": [_safe_record(record) for record in records], "total": total,
+                    "page": page, "page_size": page_size}
+        except MySQLError as exc:
+            raise RuntimeError(f"Could not read MySQL table: {exc.msg}") from exc
+        finally:
+            connection.close()
+
+    if db_type == "postgresql":
+        object_name = _valid_object_name(object_name, allow_schema=True)
+        schema, table = object_name.split(".")
+        connection = _postgres_connect(host, port, username, password, database)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position", (schema, table)
+            )
+            fields = [row[0] for row in cursor.fetchall() if not _sensitive_field(row[0])]
+            if not fields:
+                return {"fields": [], "records": [], "total": 0, "page": page, "page_size": page_size}
+            quoted_fields = ", ".join(_quote_identifier(field, '"') for field in fields)
+            quoted_object = _quote_postgres_object(object_name)
+            where = ""
+            params = []
+            if search:
+                where = " WHERE " + " OR ".join(f"CAST({_quote_identifier(field, chr(34))} AS TEXT) ILIKE %s" for field in fields)
+                params = [f"%{search}%"] * len(fields)
+            cursor.execute(f"SELECT COUNT(*) FROM {quoted_object}{where}", params)
+            total = cursor.fetchone()[0]
+            cursor.execute(
+                f"SELECT {quoted_fields} FROM {quoted_object}{where} LIMIT %s OFFSET %s", params + [page_size, offset]
+            )
+            records = [dict(zip(fields, row)) for row in cursor.fetchall()]
+            return {"fields": fields, "records": [_safe_record(record) for record in records], "total": total,
+                    "page": page, "page_size": page_size}
+        except Exception as exc:
+            raise RuntimeError(f"Could not read PostgreSQL table: {exc}") from exc
+        finally:
+            connection.close()
+
+    object_name = _valid_collection_name(object_name)
+    client = _mongo_connect(host, port, username, password)
+    try:
+        collection = client[database][object_name]
+        sample = list(collection.find({}, {"_id": 0}).limit(1000))
+        fields = sorted({str(field) for record in sample for field in record if not _sensitive_field(field)})
+        query: dict[str, Any] = {}
+        if search and fields:
+            query["$or"] = [{field: {"$regex": re.escape(search), "$options": "i"}} for field in fields]
+        total = collection.count_documents(query)
+        records = list(collection.find(query, {"_id": 0}).skip(offset).limit(page_size))
+        return {"fields": fields, "records": [_safe_record(record) for record in records], "total": total,
+                "page": page, "page_size": page_size}
+    except Exception as exc:
+        raise RuntimeError(f"Could not read MongoDB collection: {exc}") from exc
     finally:
         client.close()
 
